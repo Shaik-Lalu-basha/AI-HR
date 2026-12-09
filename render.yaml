@@ -1,4 +1,3 @@
-
 envVarGroups:
   - name: ai-hr-nexus-shared-secrets
     envVars:
@@ -6,55 +5,46 @@ envVarGroups:
         generateValue: true
 
 services:
-  # =====================================
-  # NODE.JS + REACT WEB APPLICATION
-  # =====================================
   - type: web
     name: ai-hr-nexus-web
     runtime: node
     plan: free
-    rootDir: web
-
     buildCommand: npm install && npm run build
     startCommand: npm start
-
     healthCheckPath: /api/v1/health
-
     envVars:
       - key: NODE_ENV
         value: production
-
       - key: JWT_SECRET
         generateValue: true
-
-      - key: MYSQL_URL
-        sync: false
-
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ai-hr-nexus-db
+          property: connectionString
       - key: ADMIN_EMAIL
         sync: false
-
       - key: ADMIN_PASSWORD
         sync: false
-
       - fromGroup: ai-hr-nexus-shared-secrets
-
-      # Enter the public AI service URL after deployment
       - key: AI_SERVICE_URL
-        sync: false
+        fromService:
+          type: web
+          name: ai-hr-nexus-ai
+          property: host
 
-  # =====================================
-  # PYTHON AI/ML MICROSERVICE
-  # =====================================
   - type: web
     name: ai-hr-nexus-ai
     runtime: python
     plan: free
     rootDir: ai-service
-
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
-
     healthCheckPath: /health
-
     envVars:
       - fromGroup: ai-hr-nexus-shared-secrets
+
+databases:
+  - name: ai-hr-nexus-db
+    databaseName: ai_hr_nexus
+    user: ai_hr_nexus
+    plan: free

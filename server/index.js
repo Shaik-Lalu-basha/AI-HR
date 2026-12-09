@@ -6,9 +6,9 @@ const cors = require("cors");
 const express = require("express");
 const helmet = require("helmet");
 const jwt = require("jsonwebtoken");
-const mysql = require("mysql2/promise");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { createPostgresPool } = require("./postgres");
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -21,8 +21,8 @@ const hrRoles = ["SUPER_ADMIN", "HR_MANAGER"];
 const adminRoles = ["SUPER_ADMIN"];
 
 if (!jwtSecret) throw new Error("JWT_SECRET must be set.");
-if (!process.env.MYSQL_URL && !process.env.DB_HOST) {
-  throw new Error("Set MYSQL_URL or DB_HOST to connect to MySQL.");
+if (!process.env.DATABASE_URL) {
+  throw new Error("Set DATABASE_URL to connect to PostgreSQL.");
 }
 if (isProduction && (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD)) {
   throw new Error("Set ADMIN_EMAIL and ADMIN_PASSWORD to bootstrap the first super administrator.");
@@ -31,18 +31,7 @@ if (isProduction && !process.env.AI_SERVICE_KEY) {
   throw new Error("Set AI_SERVICE_KEY on both Render services.");
 }
 
-const pool = mysql.createPool(
-  process.env.MYSQL_URL || {
-    host: process.env.DB_HOST,
-    port: Number(process.env.DB_PORT) || 3306,
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME || "ai_hr_nexus",
-    waitForConnections: true,
-    connectionLimit: 10,
-    timezone: "Z",
-  },
-);
+const pool = createPostgresPool(process.env.DATABASE_URL);
 
 app.set("trust proxy", 1);
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -55,32 +44,10 @@ app.use(cors({
 
 const ensureColumn = async (table, name, definition) => {
   const [columns] = await pool.query(
-    "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
     [table, name],
   );
-  if (!columns.length) await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${name}\` ${definition}`);
-};
-
-const migrateLegacyUsers = async () => {
-  const [tables] = await pool.query(
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'users'",
-  );
-  if (!tables.length) return;
-  const [roleColumns] = await pool.query(
-    "SELECT column_type AS columnType FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'role'",
-  );
-  if (roleColumns.length && /'admin'|'editor'/i.test(roleColumns[0].columnType)) {
-    await pool.query("ALTER TABLE users MODIFY COLUMN role VARCHAR(32) NOT NULL DEFAULT 'applicant'");
-    await pool.query(
-      "UPDATE users SET role = CASE LOWER(role) WHEN 'admin' THEN 'SUPER_ADMIN' WHEN 'editor' THEN 'HR_MANAGER' WHEN 'applicant' THEN 'APPLICANT' ELSE role END",
-    );
-    await pool.query(
-      "ALTER TABLE users MODIFY COLUMN role ENUM('SUPER_ADMIN','HR_MANAGER','EMPLOYEE','APPLICANT') NOT NULL DEFAULT 'APPLICANT'",
-    );
-  }
-  await ensureColumn("users", "phone", "VARCHAR(40) NULL");
-  await ensureColumn("users", "account_status", "ENUM('ACTIVE','DISABLED') NOT NULL DEFAULT 'ACTIVE'");
-  await ensureColumn("users", "updated_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+  if (!columns.length) await pool.query(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
 };
 
 const departmentsToSeed = [
@@ -175,11 +142,11 @@ const seedInitialData = async () => {
     const [[hrDepartment]] = await pool.query("SELECT id FROM departments WHERE name = 'People & Culture'");
     const [[engineering]] = await pool.query("SELECT id FROM departments WHERE name = 'Engineering'");
     await pool.query(
-      "INSERT INTO job_vacancies (department_id, created_by, job_title, job_description, required_skills, minimum_experience, vacancies, job_status, closing_date) SELECT ?, ?, ?, ?, ?, ?, ?, 'OPEN', DATE_ADD(CURDATE(), INTERVAL 60 DAY) WHERE NOT EXISTS (SELECT 1 FROM job_vacancies WHERE job_title = ?)",
+      "INSERT INTO job_vacancies (department_id, created_by, job_title, job_description, required_skills, minimum_experience, vacancies, job_status, closing_date) SELECT ?, ?, ?, ?, ?, ?, ?, 'OPEN', CURRENT_DATE + INTERVAL '60 days' WHERE NOT EXISTS (SELECT 1 FROM job_vacancies WHERE job_title = ?)",
       [engineering.id, hrUser, "Software Engineer", "Build and maintain reliable customer-focused software and collaborate with product teams.", "JavaScript, React, SQL, communication", 2, 2, "Software Engineer"],
     );
     await pool.query(
-      "INSERT INTO job_vacancies (department_id, created_by, job_title, job_description, required_skills, vacancies, job_status, closing_date) SELECT ?, ?, ?, ?, ?, ?, 'OPEN', DATE_ADD(CURDATE(), INTERVAL 45 DAY) WHERE NOT EXISTS (SELECT 1 FROM job_vacancies WHERE job_title = ?)",
+      "INSERT INTO job_vacancies (department_id, created_by, job_title, job_description, required_skills, vacancies, job_status, closing_date) SELECT ?, ?, ?, ?, ?, ?, 'OPEN', CURRENT_DATE + INTERVAL '45 days' WHERE NOT EXISTS (SELECT 1 FROM job_vacancies WHERE job_title = ?)",
       [hrDepartment.id, hrUser, "People Analytics Associate", "Support workforce reporting, HR data quality and people analytics projects.", "SQL, Excel, HR Analytics, communication", 1, "People Analytics Associate"],
     );
     const [[employee]] = await pool.query("SELECT e.id FROM employees e JOIN users u ON e.user_id = u.id WHERE u.email = 'employee@example.com'");
@@ -234,14 +201,15 @@ const seedInitialData = async () => {
 
 const initializeDatabase = async () => {
   await pool.query("SELECT 1");
-  await migrateLegacyUsers();
   const schema = await fs.readFile(path.join(__dirname, "..", "database", "schema.sql"), "utf8");
   for (const statement of schema.split(/;\s*(?:\r?\n|$)/).map((part) => part.trim()).filter(Boolean)) {
     await pool.query(statement);
   }
+  await ensureColumn("users", "phone", "VARCHAR(40) NULL");
+  await ensureColumn("users", "account_status", "VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'");
+  await ensureColumn("users", "updated_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP");
   await ensureColumn("resumes", "experience_years", "DECIMAL(4,1) NULL");
   await ensureColumn("candidate_match_results", "tfidf_cosine_similarity", "DECIMAL(7,5) NOT NULL DEFAULT 0");
-  await migrateLegacyUsers();
   await seedInitialData();
 };
 
@@ -286,6 +254,8 @@ const requireRoles = (...allowedRoles) => (req, res, next) => {
   if (!allowedRoles.includes(req.user.role)) return res.status(403).json({ error: "Your account cannot access this operation." });
   next();
 };
+
+const isUniqueViolation = (error) => error.code === "23505";
 
 const asyncRoute = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
@@ -381,7 +351,7 @@ api.post("/auth/register", asyncRoute(async (req, res) => {
     res.status(201).json({ user });
   } catch (error) {
     await connection.rollback();
-    if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "An account with this email already exists." });
+    if (isUniqueViolation(error)) return res.status(409).json({ error: "An account with this email already exists." });
     throw error;
   } finally {
     connection.release();
@@ -436,7 +406,7 @@ api.patch("/applicants/me", authenticate, requireRoles("APPLICANT"), asyncRoute(
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
-    await connection.query("UPDATE users SET name = ?, phone = ? WHERE id = ?", [name.trim(), String(phone).slice(0, 40), req.user.id]);
+    await connection.query("UPDATE users SET name = ?, phone = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [name.trim(), String(phone).slice(0, 40), req.user.id]);
     await connection.query("UPDATE applicants SET education = ?, experience_years = ? WHERE user_id = ?", [String(education).slice(0, 255), experience, req.user.id]);
     await connection.commit();
   } catch (error) {
@@ -526,7 +496,7 @@ api.post("/users", authenticate, requireRoles(...adminRoles), asyncRoute(async (
 api.patch("/users/:id/status", authenticate, requireRoles(...adminRoles), asyncRoute(async (req, res) => {
   if (!["ACTIVE", "DISABLED"].includes(req.body?.accountStatus)) return res.status(400).json({ error: "Choose ACTIVE or DISABLED." });
   if (Number(req.params.id) === Number(req.user.id)) return res.status(400).json({ error: "You cannot disable your own account." });
-  const [result] = await pool.query("UPDATE users SET account_status = ? WHERE id = ?", [req.body.accountStatus, req.params.id]);
+  const [result] = await pool.query("UPDATE users SET account_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [req.body.accountStatus, req.params.id]);
   if (!result.affectedRows) return res.status(404).json({ error: "User not found." });
   await audit(req, "UPDATE_STATUS", "user", req.params.id, { accountStatus: req.body.accountStatus });
   res.json({ ok: true });
@@ -565,7 +535,7 @@ api.post("/employees", authenticate, requireRoles(...hrRoles), asyncRoute(async 
     res.status(201).json({ id: employee.insertId });
   } catch (error) {
     await connection.rollback();
-    if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "An account email or employee code already exists." });
+    if (isUniqueViolation(error)) return res.status(409).json({ error: "An account email or employee code already exists." });
     throw error;
   } finally {
     connection.release();
@@ -742,7 +712,7 @@ api.post("/applications", authenticate, requireRoles("APPLICANT"), asyncRoute(as
     await audit(req, "CREATE", "job_application", result.insertId, { jobId: job.id });
     res.status(201).json({ id: result.insertId, status: "RECEIVED" });
   } catch (error) {
-    if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "You have already applied for this job." });
+    if (isUniqueViolation(error)) return res.status(409).json({ error: "You have already applied for this job." });
     throw error;
   }
 }));
@@ -788,7 +758,7 @@ api.patch("/applications/:id/status", authenticate, requireRoles(...hrRoles), as
   const allowed = ["RECEIVED", "UNDER_REVIEW", "SHORTLISTED", "INTERVIEW", "OFFERED", "HIRED", "DECLINED", "WITHDRAWN"];
   if (!allowed.includes(status)) return res.status(400).json({ error: "Choose a valid application status." });
   const [result] = await pool.query(
-    "UPDATE job_applications SET application_status = ?, reviewed_by = ?, reviewed_at = NOW(), reviewer_notes = ? WHERE id = ?",
+    "UPDATE job_applications SET application_status = ?, reviewed_by = ?, reviewed_at = NOW(), reviewer_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     [status, req.user.id, String(notes).slice(0, 5000) || null, req.params.id],
   );
   if (!result.affectedRows) return res.status(404).json({ error: "Application not found." });
@@ -815,7 +785,7 @@ api.post("/interviews", authenticate, requireRoles(...hrRoles), asyncRoute(async
       "INSERT INTO interviews (application_id, scheduled_by, interview_date, interview_mode, reviewer_notes) VALUES (?, ?, ?, ?, ?)",
       [application.id, req.user.id, when, mode, String(reviewerNotes).slice(0, 3000) || null],
     );
-    await connection.query("UPDATE job_applications SET application_status = 'INTERVIEW', reviewed_by = ?, reviewed_at = NOW() WHERE id = ?", [req.user.id, application.id]);
+    await connection.query("UPDATE job_applications SET application_status = 'INTERVIEW', reviewed_by = ?, reviewed_at = NOW(), updated_at = CURRENT_TIMESTAMP WHERE id = ?", [req.user.id, application.id]);
     const [[owner]] = await connection.query("SELECT user_id FROM applicants WHERE id = ?", [application.applicantId]);
     await connection.query(
       "INSERT INTO notifications (user_id, title, message, link) VALUES (?, ?, ?, ?)",
@@ -901,7 +871,7 @@ api.post("/skill-assessments", authenticate, requireRoles(...hrRoles, "EMPLOYEE"
   try {
     await connection.beginTransaction();
     await connection.query(
-      "INSERT INTO employee_skills (employee_id, skill_id, proficiency_level) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE proficiency_level = VALUES(proficiency_level), assessed_at = NOW()",
+      "INSERT INTO employee_skills (employee_id, skill_id, proficiency_level) VALUES (?, ?, ?) ON CONFLICT (employee_id, skill_id) DO UPDATE SET proficiency_level = EXCLUDED.proficiency_level, assessed_at = NOW()",
       [employee.id, skill.id, value],
     );
     const [result] = await connection.query(
@@ -994,7 +964,7 @@ api.post("/training/recommendations", authenticate, requireRoles(...hrRoles, "EM
   });
   for (const item of output.recommendations) {
     await pool.query(
-      "INSERT INTO learning_recommendations (employee_id, course_id, recommendation_score, recommendation_reason, model_version) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE recommendation_score = VALUES(recommendation_score), recommendation_reason = VALUES(recommendation_reason), model_version = VALUES(model_version)",
+      "INSERT INTO learning_recommendations (employee_id, course_id, recommendation_score, recommendation_reason, model_version) VALUES (?, ?, ?, ?, ?) ON CONFLICT (employee_id, course_id) DO UPDATE SET recommendation_score = EXCLUDED.recommendation_score, recommendation_reason = EXCLUDED.recommendation_reason, model_version = EXCLUDED.model_version",
       [employee.id, item.course.id, item.score, item.reason, output.modelVersion],
     );
   }
@@ -1011,7 +981,7 @@ api.post("/training/enroll", authenticate, requireRoles(...hrRoles, "EMPLOYEE"),
     await audit(req, "ENROLL", "employee_training", result.insertId);
     res.status(201).json({ id: result.insertId });
   } catch (error) {
-    if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "The employee is already enrolled in this course." });
+    if (isUniqueViolation(error)) return res.status(409).json({ error: "The employee is already enrolled in this course." });
     throw error;
   }
 }));
@@ -1083,7 +1053,7 @@ api.post("/feedback/:id/analyze", authenticate, requireRoles(...hrRoles), asyncR
   if (!item) return res.status(404).json({ error: "Feedback record not found." });
   const output = await callAi("/api/v1/sentiment/analyze", { text: item.text });
   await pool.query(
-    "INSERT INTO sentiment_results (feedback_id, sentiment_label, sentiment_score, confidence_score, model_version) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE sentiment_label = VALUES(sentiment_label), sentiment_score = VALUES(sentiment_score), confidence_score = VALUES(confidence_score), model_version = VALUES(model_version), analyzed_at = NOW()",
+    "INSERT INTO sentiment_results (feedback_id, sentiment_label, sentiment_score, confidence_score, model_version) VALUES (?, ?, ?, ?, ?) ON CONFLICT (feedback_id) DO UPDATE SET sentiment_label = EXCLUDED.sentiment_label, sentiment_score = EXCLUDED.sentiment_score, confidence_score = EXCLUDED.confidence_score, model_version = EXCLUDED.model_version, analyzed_at = NOW()",
     [item.id, output.label, output.label === "POSITIVE" ? output.confidence ?? 0 : output.label === "NEGATIVE" ? -(output.confidence ?? 0) : 0, output.confidence ?? 0, output.modelVersion],
   );
   await storePrediction(req, "Employee Feedback Sentiment", "feedback", item.id, { feedbackId: item.id }, output, output.disclaimer, output.confidence);
@@ -1201,7 +1171,7 @@ api.post("/workforce/records", authenticate, requireRoles(...hrRoles), asyncRout
   const required = Number(requiredCount);
   if (!departmentId || !Number.isFinite(date.getTime()) || !Number.isInteger(current) || current < 0 || current > 2147483647 || !Number.isInteger(required) || required < 0 || required > 2147483647) return res.status(400).json({ error: "Choose a department, reporting date and headcount values between 0 and 2,147,483,647." });
   const [result] = await pool.query(
-    "INSERT INTO workforce_records (department_id, reporting_period, employee_count, required_count, created_by) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE employee_count = VALUES(employee_count), required_count = VALUES(required_count), created_by = VALUES(created_by)",
+    "INSERT INTO workforce_records (department_id, reporting_period, employee_count, required_count, created_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT (department_id, reporting_period) DO UPDATE SET employee_count = EXCLUDED.employee_count, required_count = EXCLUDED.required_count, created_by = EXCLUDED.created_by",
     [departmentId, reportingPeriod, current, required, req.user.id],
   );
   await audit(req, "UPSERT", "workforce_record", result.insertId || null);
@@ -1422,8 +1392,8 @@ app.get("*", (req, res, next) => {
 app.use((error, _req, res, _next) => {
   if (res.headersSent) return;
   if (error.type === "entity.too.large" || error.status === 413) return res.status(413).json({ error: "Request exceeds the permitted file or body size." });
-  if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "A record with the same unique value already exists." });
-  if (error.code === "ER_NO_REFERENCED_ROW_2") return res.status(400).json({ error: "A selected organization, department, employee or course no longer exists." });
+  if (isUniqueViolation(error)) return res.status(409).json({ error: "A record with the same unique value already exists." });
+  if (error.code === "23503" || error.code === "23514") return res.status(400).json({ error: "A selected organization, department, employee or course is invalid." });
   console.error(error);
   res.status(error.status || 500).json({ error: error.status ? error.message : "The request could not be completed. Check the service logs and try again." });
 });

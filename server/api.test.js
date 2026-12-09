@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 process.env.JWT_SECRET = "ai-hr-nexus-api-test-secret";
-process.env.MYSQL_URL = "mysql://test:test@127.0.0.1:3306/ai_hr_nexus_test?connectTimeout=250";
+process.env.DATABASE_URL = "postgresql://test:test@127.0.0.1:5432/ai_hr_nexus_test";
 process.env.NODE_ENV = "test";
 
 const { app, pool } = require("./index");
