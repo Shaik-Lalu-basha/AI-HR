@@ -10,7 +10,7 @@ services:
     runtime: node
     plan: free
     rootDir: web
-    plan: starter
+    
     buildCommand: npm install && npm run build
     startCommand: npm start
     healthCheckPath: /api/v1/health
